@@ -6,6 +6,14 @@
 - **`--rust` CLI flag renamed to `--rust-phylo-hmm`** for symmetry with the new `--rust-transducer` (regular WFST codegen). Same semantics — multidim Forward / Viterbi DP on a phylo-composed generator. All Makefile targets, tests, and docs updated. Downstream callers using `boss … --rust` need to switch to `--rust-phylo-hmm`.
 - **`--tkf92-branch-AAA-MMM` is now a 6-state WFST** `[begin, match, hold, insert, delete, end]` that correctly factors the joint TKF92 pair HMM by the zero-inflated `--tkf92-root-AAA-MMM` singlet. The extra `hold` state distinguishes pre-input from post-input inserts: transitions out of `begin`/`hold` divide by κ (singlet still at start), while transitions out of `match`/`insert`/`delete` divide by ν (singlet in its insert loop). The previous 5-state version did not factor the zero-inflated singlet correctly.
 
+### Fixed
+- **Fused Plan7+transducer kernels (JAX, JavaScript, WebGPU)** gave wrong scores for most transducers with more than one state (e.g. `translate`, `prot2dna`), or that write without reading, read without writing, or can't read every amino acid. Some paths were counted twice and others missed. The generic JAX kernel (`FusedMachine`) gave wrong Forward scores even for a one-state transducer. Scores from these kernels will change.
+- **WebGPU single-sequence fused kernel** returned 0 for every input on devices with the default 16 KB workgroup memory limit, and both WebGPU fused kernels returned 0 for transducers with more than 8 states. GPU validation errors now throw instead of being read back as 0, so `MachineBoss` falls back to the CPU.
+
+### Added
+- **`rust/fused-plan7`**: Rust port of the fused Plan7+transducer Forward/Viterbi kernel. Builds for WebAssembly. `make test-rust-fused-plan7` runs its tests.
+- Exact reference scores for all the fused kernels, in `t/hmmer/fused-plan7-cases.json`.
+
 ### Added
 - **`--evolmoves-root-AAA-MMM`** and **`--evolmoves-branch-AAA-MMM`**: new TKF92 variant whose root is a non-zero-inflated ν-geometric singlet (P(L=0)=1−ν, P(L=k≥1)=ν^k·(1−ν)) and whose branch is the 5-state regularised conditional pair HMM that uniformly divides input-consuming transitions by ν. Composing the two recovers the standard 5-state TKF92 joint pair HMM matrix to ulp; equivalent to composing `--tkf92-root` with `--tkf92-branch` (the new 6-state). Useful when you want a uniform conditional normalisation.
 

@@ -219,6 +219,7 @@ linear chain structure:
 - Outer `jax.lax.scan` over output positions
 - Inner `jax.lax.scan` over core profile nodes k=1..K ({M, I, D} blocks)
 - Flanking states (N, C, E, J) handled separately
+- Extra passes per output position if the transducer can read without writing
 
 Complexity: O(Lo × K × S_td²) instead of O(Lo × S_p7² × S_td).
 
@@ -402,7 +403,7 @@ Test categories:
 - **Viterbi ≤ Forward**: invariant check
 - **Backward[start] = Forward**: log-likelihood consistency
 - **Forward-Backward counts vs C++ `boss -C`**: per-parameter expected counts match
-- **Fused Plan7 vs generic fused**: matching log-likelihoods for HMMER profiles
+- **Fused Plan7 and generic fused**: Forward and Viterbi match exact scores shared with the JS and Rust kernels (`t/hmmer/fused-plan7-cases.json`)
 - **Neural = standard**: constant params match standard forward/viterbi
 - **Neural backward = forward**: backward[start] equals forward log-likelihood
 - **Neural grad**: JAX autodiff through position-dependent parameters

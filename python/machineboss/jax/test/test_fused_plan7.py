@@ -3,6 +3,7 @@
 import json
 import math
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -285,3 +286,68 @@ class TestFusedPlan7BugRegression:
         # If N/C are unpopulated, the result would be -Infinity or very negative
         assert ll > -100, \
             f"Forward={ll} is too negative — flanking states likely unpopulated"
+
+
+def _reference_cases():
+    """Exact scores shared with the JS and Rust tests (short profile, for speed).
+
+    See t/hmmer/make-fused-plan7-cases.py.
+    """
+    root = Path(__file__).resolve().parents[4]
+    with open(root / "t" / "hmmer" / "fused-plan7-cases.json") as f:
+        refs = json.load(f)
+    cases = [c for c in refs["cases"] if c["hmm"].endswith("short.hmm")]
+    return root, refs["transducers"], cases
+
+
+_ROOT, _TRANSDUCERS, _CASES = _reference_cases()
+
+
+class TestFusedPlan7Exact:
+    """Plan7-aware kernel against exact scores.
+
+    Covers transducers that write without reading, read without writing, have
+    silent cycles, or cannot read every residue.
+    """
+
+    @staticmethod
+    def _transducer(name):
+        spec = _TRANSDUCERS[name]
+        machine = spec.get("machine")
+        if machine is None:
+            machine = json.loads((_ROOT / spec["file"]).read_text())
+        params = {}
+        for p in spec.get("params", []):
+            params.update(json.loads((_ROOT / p).read_text()) if isinstance(p, str) else p)
+        return EvaluatedMachine.from_machine(Machine.from_json(json.dumps(machine)), params)
+
+    @pytest.mark.parametrize("name,multihit", sorted({(c["transducer"], c["multihit"]) for c in _CASES}))
+    def test_exact_scores(self, name, multihit):
+        td_em = self._transducer(name)
+        for c in _CASES:
+            if (c["transducer"], c["multihit"]) != (name, multihit):
+                continue
+            with open(_ROOT / c["hmm"]) as f:
+                fm = FusedPlan7Machine.build(HmmerModel.read(f), td_em, multihit=multihit)
+            seq = jnp.array(td_em.tokenize_output(list(c["seq"])), dtype=jnp.int32)
+            assert float(fused_plan7_log_forward(fm, seq)) == \
+                pytest.approx(c["forward"], abs=1e-3), f"Forward {c}"
+            assert float(fused_plan7_log_viterbi(fm, seq)) == \
+                pytest.approx(c["viterbi"], abs=1e-3), f"Viterbi {c}"
+
+    @pytest.mark.parametrize("name", ["echo", "echo-x", "insert", "delete", "translate"])
+    def test_generic_exact_scores(self, boss_path, name):
+        """Generic FusedMachine kernel against the same scores."""
+        td_em = self._transducer(name)
+        for c in _CASES:
+            if (c["transducer"], c["multihit"]) != (name, False):
+                continue
+            gen = subprocess.run([boss_path, "--hmmer-plan7", str(_ROOT / c["hmm"])],
+                                 capture_output=True, text=True, check=True).stdout
+            fm = FusedMachine.build(
+                EvaluatedMachine.from_machine(Machine.from_json(gen)), td_em)
+            seq = jnp.array(td_em.tokenize_output(list(c["seq"])), dtype=jnp.int32)
+            assert float(fused_log_forward(fm, seq)) == \
+                pytest.approx(c["forward"], abs=1e-3), f"Forward {c}"
+            assert float(fused_log_viterbi(fm, seq)) == \
+                pytest.approx(c["viterbi"], abs=1e-3), f"Viterbi {c}"
