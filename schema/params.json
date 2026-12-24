@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/schema#",
-  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/params.json",
+  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/params.json",
   "description": "MachineBoss parameter assignments schema",
   "type": "object",
   "patternProperties": {

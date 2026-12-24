@@ -6,7 +6,7 @@ permalink: /
 
 ![](assets/machineboss.gif)
 
-[![CI](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml/badge.svg)](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://github.com/evoldoers/machineboss/blob/master/LICENSE) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/evoldoers/machineboss/tree/master/python/)
+[![CI](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml/badge.svg)](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://github.com/evoldoers/machineboss/blob/main/LICENSE) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/evoldoers/machineboss/tree/main/python/)
 
 Machine Boss is a toolkit for working with the state machines used in bioinformatics:
 HMMs, profile HMMs, pair HMMs, phylogenetic HMMs, regular expressions, and weighted finite-state transducers.
@@ -60,7 +60,7 @@ npm install                                # needed for tests
 make test                                  # runs full test suite
 ```
 
-For full installation instructions see [INSTALL.md](https://github.com/evoldoers/machineboss/blob/master/INSTALL.md).
+For full installation instructions see [INSTALL.md](https://github.com/evoldoers/machineboss/blob/main/INSTALL.md).
 
 ## Citation
 

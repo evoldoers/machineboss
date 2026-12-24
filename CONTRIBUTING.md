@@ -27,10 +27,10 @@ Requires Python 3.10+. The `[jax]` extra is needed for JAX-based tests.
 ## Pull request workflow
 
 1. Fork the repository
-2. Create a feature branch from `master`
+2. Create a feature branch from `main`
 3. Make your changes
 4. Run both C++ and Python tests
-5. Open a pull request against `master`
+5. Open a pull request against `main`
 
 ## Code style
 

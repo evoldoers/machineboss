@@ -9,7 +9,7 @@ permalink: /json-format/
 Machine Boss uses a JSON representation of
 [weighted finite-state transducers](https://en.wikipedia.org/wiki/Finite-state_transducer) (WFSTs).
 This page documents every schema the program defines, with examples.
-The authoritative schemas live in the [`schema/`](https://github.com/evoldoers/machineboss/tree/master/schema) directory of the repository.
+The authoritative schemas live in the [`schema/`](https://github.com/evoldoers/machineboss/tree/main/schema) directory of the repository.
 
 {: .no_toc }
 
@@ -266,13 +266,13 @@ Used with the `-D/--data` CLI option.
 
 ## Schema Files
 
-The JSON Schema source files are located in the [`schema/`](https://github.com/evoldoers/machineboss/tree/master/schema) directory of the repository:
+The JSON Schema source files are located in the [`schema/`](https://github.com/evoldoers/machineboss/tree/main/schema) directory of the repository:
 
-- [`schema/machine.json`](https://github.com/evoldoers/machineboss/blob/master/schema/machine.json) --- Transducer schema
-- [`schema/expr.json`](https://github.com/evoldoers/machineboss/blob/master/schema/expr.json) --- Weight expression schema
-- [`schema/params.json`](https://github.com/evoldoers/machineboss/blob/master/schema/params.json) --- Parameter assignments schema
-- [`schema/defs.json`](https://github.com/evoldoers/machineboss/blob/master/schema/defs.json) --- Function definitions schema
-- [`schema/constraints.json`](https://github.com/evoldoers/machineboss/blob/master/schema/constraints.json) --- Normalization constraints schema
-- [`schema/namedsequence.json`](https://github.com/evoldoers/machineboss/blob/master/schema/namedsequence.json) --- Named sequence schema
-- [`schema/seqpair.json`](https://github.com/evoldoers/machineboss/blob/master/schema/seqpair.json) --- Sequence-pair schema
-- [`schema/seqpairlist.json`](https://github.com/evoldoers/machineboss/blob/master/schema/seqpairlist.json) --- Sequence-pair list schema
+- [`schema/machine.json`](https://github.com/evoldoers/machineboss/blob/main/schema/machine.json) --- Transducer schema
+- [`schema/expr.json`](https://github.com/evoldoers/machineboss/blob/main/schema/expr.json) --- Weight expression schema
+- [`schema/params.json`](https://github.com/evoldoers/machineboss/blob/main/schema/params.json) --- Parameter assignments schema
+- [`schema/defs.json`](https://github.com/evoldoers/machineboss/blob/main/schema/defs.json) --- Function definitions schema
+- [`schema/constraints.json`](https://github.com/evoldoers/machineboss/blob/main/schema/constraints.json) --- Normalization constraints schema
+- [`schema/namedsequence.json`](https://github.com/evoldoers/machineboss/blob/main/schema/namedsequence.json) --- Named sequence schema
+- [`schema/seqpair.json`](https://github.com/evoldoers/machineboss/blob/main/schema/seqpair.json) --- Sequence-pair schema
+- [`schema/seqpairlist.json`](https://github.com/evoldoers/machineboss/blob/main/schema/seqpairlist.json) --- Sequence-pair list schema

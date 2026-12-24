@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/schema#",
-  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/namedsequence.json",
+  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/namedsequence.json",
   "description": "MachineBoss named sequence schema",
   "type": "object",
   "required": ["sequence"],
