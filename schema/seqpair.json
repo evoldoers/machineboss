@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/schema#",
-  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/seqpair.json",
+  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/seqpair.json",
   "description": "MachineBoss sequence-pair schema",
   "type": "object",
   "oneOf": [
@@ -9,10 +9,10 @@
       "additionalProperties": false,
       "properties": {
         "input": {
-          "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/namedsequence.json"
+          "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/namedsequence.json"
         },
         "output": {
-          "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/namedsequence.json"
+          "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/namedsequence.json"
         },
         "meta": { }
       }

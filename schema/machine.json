@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/schema#",
-  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/machine.json",
+  "id": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/machine.json",
   "description": "MachineBoss transducer schema",
   "definitions": {
     "machine": {
@@ -58,7 +58,7 @@
                             "to": {},
                             "in": { "type": "string" },
                             "out": { "type": "string" },
-                            "weight": { "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/expr.json" }
+                            "weight": { "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/expr.json" }
                           },
                           "additionalProperties": false
                         },
@@ -89,11 +89,11 @@
               }
             },
             "defs": {
-              "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/defs.json"
+              "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/defs.json"
             },
             "cons": {
               "type": "object",
-              "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/master/schema/constraints.json"
+              "$ref": "https://raw.githubusercontent.com/evoldoers/machineboss/main/schema/constraints.json"
             },
             "params": {
               "type": "array",
