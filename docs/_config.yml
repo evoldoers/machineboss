@@ -13,6 +13,6 @@ aux_links:
   "GitHub":
     - "https://github.com/evoldoers/machineboss"
 
-footer_content: "Machine Boss is distributed under the <a href=\"https://github.com/evoldoers/machineboss/blob/master/LICENSE\">BSD-3-Clause License</a>."
+footer_content: "Machine Boss is distributed under the <a href=\"https://github.com/evoldoers/machineboss/blob/main/LICENSE\">BSD-3-Clause License</a>."
 
 permalink: pretty

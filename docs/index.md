@@ -6,12 +6,17 @@ permalink: /
 
 ![](assets/machineboss.gif)
 
-[![CI](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml/badge.svg)](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://github.com/evoldoers/machineboss/blob/master/LICENSE) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/evoldoers/machineboss/tree/master/python/)
+[![CI](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml/badge.svg)](https://github.com/evoldoers/machineboss/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://github.com/evoldoers/machineboss/blob/main/LICENSE) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/evoldoers/machineboss/tree/main/python/)
 
-Many HMM libraries for bioinformatics
-focus on inference tasks, such as likelihood calculation, parameter-fitting, and alignment.
-Machine Boss can do these things too: on CPUs, on GPUs, on the web, or differentiably. It also goes beyond inference to abstract construction, introducing a set of operations for **manipulation** of the state machines themselves. The aim is to make it as quick and easy to prototype automata-based experiments in bioinformatics as it is to prototype regular expressions.
-(Machine Boss does, in fact, support regular expression syntax---along with many other file formats and patterns.)
+Machine Boss is a toolkit for working with the state machines used in bioinformatics:
+HMMs, profile HMMs, pair HMMs, phylogenetic HMMs, regular expressions, and weighted finite-state transducers.
+It can be used to build machines, combine them, fit them to data, and align sequences with them.
+The program is pretty fast for inference by itself; it can also generate code in Rust, C++, JavaScript, and WebGPU,
+and provides a Python/JAX library for differentiable inference, as used in CTC loss functions for sequence-structured neural networks.
+It is particularly well-suited as a reference tool for debugging custom implementations.
+
+Many HMM libraries focus on inference: likelihood calculation, parameter-fitting, and alignment.
+Machine Boss can do these things too, but it also gives you a set of operations for **manipulation** of the state machines themselves. The aim is to make it as quick and easy to prototype automata-based experiments in bioinformatics as it is to prototype regular expressions.
 
 Machine Boss allows you to manipulate state machines
 by concatenating, composing, intersecting, reverse complementing, Kleene-starring, and other such [operations](https://en.wikipedia.org/wiki/Finite-state_transducer).
@@ -55,7 +60,7 @@ npm install                                # needed for tests
 make test                                  # runs full test suite
 ```
 
-For full installation instructions see [INSTALL.md](https://github.com/evoldoers/machineboss/blob/master/INSTALL.md).
+For full installation instructions see [INSTALL.md](https://github.com/evoldoers/machineboss/blob/main/INSTALL.md).
 
 ## Citation
 
