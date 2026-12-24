@@ -1,10 +1,12 @@
 //! Fused Plan7 + transducer Forward/Viterbi kernel (Rust).
 //!
-//! A faithful, numerically close-to-bit-identical port of Machine Boss's CPU
-//! JavaScript reference `js/webgpu/cpu/fused-plan7.mjs` (which is itself the
-//! reference for the WebGPU f32 kernel). It scores an output sequence (e.g. DNA)
-//! against a protein Plan7 profile HMM *fused* with a protein->output transducer
-//! (e.g. a codon + intron model), without materializing the composed state space.
+//! A port of Machine Boss's CPU JavaScript kernel `js/webgpu/cpu/fused-plan7.mjs`.
+//! It scores an output sequence (e.g. DNA) against a protein Plan7 profile HMM
+//! *fused* with a protein->output transducer (e.g. a codon + intron model),
+//! without materializing the composed state space. The result is the same as
+//! `boss --hmmer-plan7 profile.hmm --compose transducer.json -L` (or `-V`; but
+//! where there are silent cycles, `boss` sums them out when composing, so its
+//! Viterbi score can be higher than that of the single best path).
 //!
 //! # What this crate provides
 //!
@@ -15,24 +17,15 @@
 //! - [`build_fused_plan7`] — build the fused-machine data (`fm`) once.
 //! - [`fused_plan7_forward`] / [`fused_plan7_viterbi`] — run the DP.
 //!
-//! # Sparse transducer (the key efficiency change vs. the JS reference)
+//! # Cost
 //!
-//! The JS CPU reference iterates the DENSE `S_td x S_td` transducer matrix for
-//! every emission (`O(L * K * S_td^2)`). For real transducers (e.g. `prot2dna`
-//! with ~132 states) that is far too slow. This crate iterates only the
-//! transitions that actually exist: per `(in_tok, out_tok)`, a list of
-//! `(src, dst, log_weight)` edges (plus the dense silent block, which the
-//! fixed-point silent closure genuinely needs dense). Cost becomes
-//! `O(L * K * nnz)`. Skipping absent (`NEG_INF`) entries is exactly equivalent
-//! to the dense reduce because `NEG_INF` is the identity of both the logsumexp
-//! and the max-plus reduce.
+//! Only transducer transitions that exist are visited: per `(in_tok, out_tok)`,
+//! a list of `(src, dst, log_weight)` edges. The cost is `O(L * K * nnz)`, times
+//! the number of passes needed for paths on which residues are read silently.
 //!
 //! # Numerics
 //!
-//! All math is f64. Per-column reduces are performed in the same order
-//! (`src` ascending) and with the same two-pass logsumexp formulation as the JS
-//! `reduce`, so results match the CPU JS reference to tight tolerance (Forward
-//! within ~1e-6, Viterbi essentially exact on the test fixtures).
+//! All math is f64. The tests check against exact scores to within 1e-6.
 //!
 //! # Wasm
 //!

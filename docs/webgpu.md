@@ -302,11 +302,13 @@ fused DP). Two GPU kernels are provided:
 
 - **Batch kernel**: B sequences scored in parallel (one workgroup per sequence).
   Best for database search.
-- **Single-sequence kernel**: K threads cooperate per output position
-  (one per profile node). Best for large profiles on single sequences.
+- **Single-sequence kernel**: up to 256 threads share the DP cells of one sequence.
+  The cells must fit in workgroup memory (16 KB by default, or about
+  680 / _S_ profile nodes for an _S_-state transducer). If they don't,
+  the batch kernel is used instead.
 
 Both use f32 (WebGPU limitation). CPU fallback uses Float64.
-GPU-vs-CPU agreement is within ~0.5 for Forward (logsumexp accumulation in f32).
+On the test cases, the GPU kernels are within 0.01 of the exact scores.
 
 ### `MachineBoss.createFusedPlan7(hmmerText, transducerJSON, params?, options?)`
 

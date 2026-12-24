@@ -191,6 +191,36 @@ console.log('Testing fused Forward vs reference values...');
 }
 
 // ============================================================
+// Test: Exact reference scores, shared with the Python and Rust tests
+// ============================================================
+// See t/hmmer/make-fused-plan7-cases.py. Covers transducers that write without
+// reading, read without writing, have silent cycles, or can't read every residue.
+console.log('Testing against exact reference scores...');
+
+const refs = loadJSON('t/hmmer/fused-plan7-cases.json');
+const refTransducers = {};
+for (const [name, spec] of Object.entries(refs.transducers)) {
+  const params = Object.assign({}, ...(spec.params || []).map(
+    p => typeof p === 'string' ? loadJSON(p) : p));
+  refTransducers[name] = prepareMachine(spec.machine || loadJSON(spec.file), params);
+}
+
+function buildRefCase(c) {
+  const prepared = refTransducers[c.transducer];
+  return {
+    label: `${c.hmm} ${c.transducer} '${c.seq}'${c.multihit ? ' multihit' : ''}`,
+    fused: buildFusedPlan7(parseHmmer(loadText(c.hmm)), prepared, { multihit: c.multihit }),
+    seq: tokenize(c.seq, prepared.outputAlphabet),
+  };
+}
+
+for (const c of refs.cases) {
+  const { label, fused, seq } = buildRefCase(c);
+  assertClose(fusedPlan7Forward(fused, seq), c.forward, 1e-6, `Forward ${label}`);
+  assertClose(fusedPlan7Viterbi(fused, seq), c.viterbi, 1e-6, `Viterbi ${label}`);
+}
+
+// ============================================================
 // Test: Viterbi <= Forward
 // ============================================================
 console.log('Testing Viterbi <= Forward...');
@@ -316,7 +346,7 @@ console.log('Testing MachineBoss batch API (CPU)...');
 // ============================================================
 // GPU tests (auto-skip if WebGPU unavailable)
 // ============================================================
-const GPU_TOL = 0.5; // f32 vs f64 accumulation tolerance
+const GPU_TOL = 0.01; // f32 vs f64 accumulation tolerance
 
 const detected = await detectBackend();
 const hasGPU = detected.backend === 'webgpu';
@@ -408,6 +438,22 @@ if (!hasGPU) {
     const singleResult = await fusedPlan7SingleGPU(detected.device, fused, acdeSeq, 'logsumexp');
     assertClose(batchResult[0], singleResult, 0.01,
       `GPU batch[0] matches single for 'ACDE'`);
+  }
+
+  // GPU against the exact reference scores (short profile only, for speed)
+  console.log('Testing GPU against exact reference scores...');
+  {
+    const { fusedPlan7BatchGPU } = await import('../gpu/fused-plan7-batch.mjs');
+    const { fusedPlan7SingleGPU } = await import('../gpu/fused-plan7-single.mjs');
+    for (const c of refs.cases.filter(c => c.hmm.includes('short') && c.transducer !== 'prot2dna')) {
+      const { label, fused: fm, seq } = buildRefCase(c);
+      for (const [semiring, expected] of [['logsumexp', c.forward], ['maxplus', c.viterbi]]) {
+        const [batch] = await fusedPlan7BatchGPU(detected.device, fm, [seq], semiring);
+        const single = await fusedPlan7SingleGPU(detected.device, fm, seq, semiring);
+        assertClose(batch, expected, GPU_TOL, `GPU batch ${semiring} ${label}`);
+        assertClose(single, expected, GPU_TOL, `GPU single ${semiring} ${label}`);
+      }
+    }
   }
 
   // GPU Viterbi <= Forward

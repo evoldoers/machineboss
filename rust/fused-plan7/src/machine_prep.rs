@@ -2,9 +2,7 @@
 //!
 //! Faithful port of `js/webgpu/internal/machine-prep.mjs`, EXCEPT the transition
 //! tensor is stored sparsely instead of as a dense `[n_in * n_out * S * S]`
-//! array. The JS reference iterates the dense `S*S` block for every emission;
-//! for a real transducer (e.g. `prot2dna` with ~132 states) that is
-//! `O(L * K * S^2)`. We instead store, per `(in_tok, out_tok)`, the list of
+//! array: we store, per `(in_tok, out_tok)`, the list of
 //! `(src, dst, log_weight)` actually present, giving `O(L * K * nnz)`.
 //!
 //! Skipping `NEG_INF` (absent) entries is *exactly* behaviour-preserving: the
@@ -18,7 +16,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use crate::logmath::{logaddexp, NEG_INF};
+use crate::logmath::logaddexp;
 
 /// One sparse transition: `value[dst] = plus(value[dst], v[src] + log_weight)`.
 #[derive(Clone, Copy, Debug)]
@@ -42,17 +40,9 @@ pub struct PreparedMachine {
     /// Sparse edges keyed by `(in_tok, out_tok)`. Within each list, edges are
     /// sorted by `dst` ascending then `src` ascending. The DP consumes them
     /// grouped by `dst`: for each `dst` it folds `v[src] + log_weight` over the
-    /// contiguous run of edges with that `dst`, in `src`-ascending order. That is
-    /// exactly the per-column reduce the dense JS scan performs
-    /// (`reduce_src(v[src] + trans[src*S+dst])`), so the logsumexp accumulation is
-    /// bit-identical. (Absent `src` entries are NEG_INF = reduce identity, so
-    /// skipping them changes nothing.)
+    /// contiguous run of edges with that `dst`. (Absent `src` entries are NEG_INF =
+    /// reduce identity, so skipping them changes nothing.)
     pub edges: HashMap<(usize, usize), Vec<SparseEdge>>,
-    /// The silent block `(in=0, out=0)` as a dense `S*S` matrix in row-major
-    /// `[src*S + dst]` order (NEG_INF where absent). The JS `td_silent` is used
-    /// densely (fixed-point iteration touches every entry), so we keep it dense
-    /// too for an exact match.
-    pub silent_dense: Vec<f64>,
 }
 
 impl PreparedMachine {
@@ -262,10 +252,8 @@ pub fn prepare_machine(
     }
 
     // Materialize sparse edge lists per (in,out), then sort each list by
-    // (dst, src) so the DP can fold per-dst columns in src-ascending order
-    // (bit-identical to the dense per-column reduce; see the `edges` doc).
+    // (dst, src) so the DP can fold per-dst columns (see the `edges` doc).
     let mut edges: HashMap<(usize, usize), Vec<SparseEdge>> = HashMap::new();
-    let mut silent_dense = vec![NEG_INF; s * s];
     for ((in_idx, out_idx, src, dst), lw) in acc.into_iter() {
         edges
             .entry((in_idx, out_idx))
@@ -275,9 +263,6 @@ pub fn prepare_machine(
                 dst,
                 log_weight: lw,
             });
-        if in_idx == 0 && out_idx == 0 {
-            silent_dense[src as usize * s + dst as usize] = lw;
-        }
     }
     for list in edges.values_mut() {
         list.sort_by(|a, b| a.dst.cmp(&b.dst).then(a.src.cmp(&b.src)));
@@ -290,7 +275,6 @@ pub fn prepare_machine(
         input_alphabet,
         output_alphabet,
         edges,
-        silent_dense,
     })
 }
 
@@ -321,7 +305,7 @@ pub fn tokenize(seq: &str, alphabet: &[String]) -> Result<Vec<u32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logmath::Semiring;
+    use crate::logmath::{Semiring, NEG_INF};
     use serde_json::json;
 
     #[test]

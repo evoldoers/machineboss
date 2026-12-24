@@ -1,24 +1,37 @@
 """Plan7-aware fused DP with nested scans.
 
-Exploits the linear chain structure of Plan7 profile HMMs for efficient
-fused DP with a transducer. Takes an HmmerModel directly (not a generic
-Machine) to access the Plan7 topology.
+Scores an output sequence against (Plan7 profile HMM) x (transducer) without
+materializing the composed state space. Takes an HmmerModel directly (not a
+generic Machine) to exploit the linear chain structure of Plan7. Computes the
+same quantity as `boss --hmmer-plan7 profile.hmm --compose transducer.json -L`
+(or -V).
+
+Each composite path must be counted exactly once, so the order in which the two
+machines move is fixed, following the "waiting machine" convention that `boss`
+uses for composition:
+
+  1. Whenever Plan7 has just emitted a residue (or is at the start), the
+     transducer makes all its input-free moves: silent transitions, and
+     transitions that write output without reading a residue.
+  2. The transducer then waits, and Plan7 makes its silent moves, up to the
+     next state that emits.
+  3. Plan7 emits a residue, and the transducer reads it, with or without
+     writing an output symbol.
+
+So there are two disjoint sets of DP cells, each with R = 2K+3 rows of S_td
+transducer states:
+
+  row          0..K-1   K..2K-1   2K   2K+1   2K+2
+  post[row]    Mx_k     Ix_k      Nx   Cx     Jx     (just emitted; step 1)
+  pre[row]     M_k      I_k       N    C      J      (about to emit; step 3)
+
+and emission maps pre[row] to post[row] for every row.
 
 Architecture:
   - Outer jax.lax.scan over output sequence positions
   - Inner jax.lax.scan over core profile nodes k=1..K
-  - Flanking states (N, C, J) handled separately at each outer step
-
-The composite state between output positions is:
-  - core_m[k, td]: probability of being at M_k x transducer state td
-  - core_d[k, td]: probability of being at D_k x transducer state td
-  - flanking[f, td]: probability of being at flanking state f x td
-
-The inner scan carries (m_entering, d_entering) x S_td through core
-positions, which is O(S_td) per step instead of O(S_p7 * S_td).
 
 Semiring-parameterized: same code for Forward (LOGSUMEXP) and Viterbi (MAXPLUS).
-JIT-compilable: all loops use jax.lax.scan.
 """
 
 from __future__ import annotations
@@ -36,16 +49,8 @@ from .types import NEG_INF
 from .semiring import LogSemiring, LOGSUMEXP, MAXPLUS
 
 
-# Flanking state indices (within the flanking array)
-_N = 0
-_NX = 1
-_B = 2
-_E = 3
-_CX = 4
-_C = 5
-_JX = 6
-_J = 7
-N_FLANKING = 8
+# Stop summing silent-consumption passes once each adds less than this (log units)
+_CONVERGENCE_TOL = 1e-6
 
 
 @dataclass
@@ -179,6 +184,12 @@ class FusedPlan7Machine:
         for aa_idx, sym in enumerate(hmmer.alph):
             if sym in td_in_map:
                 aa_to_td_in[aa_idx] = td_in_map[sym]
+            else:
+                # The transducer cannot read this residue, so it can never be
+                # emitted. (Leaving it mapped to token 0 would treat it as epsilon.)
+                log_match_emit[:, aa_idx] = NEG_INF
+                log_ins_emit[:, aa_idx] = NEG_INF
+                log_null_emit[aa_idx] = NEG_INF
 
         return cls(
             K=K, n_aa=n_aa, S_td=S_td, n_out_td=n_out_td,
@@ -203,434 +214,154 @@ def _td_matvec(td_trans, v, semiring):
     return semiring.reduce(v[:, None] + td_trans, axis=0)
 
 
-def _td_emit_produce(v_td, aa_emit_log, aa_to_td_in, td_log_trans, out_tok, semiring):
-    """Emit amino acid via Plan7, transducer consumes and produces output.
-
-    Args:
-        v_td: (S_td,) current transducer state values
-        aa_emit_log: (n_aa,) log emission weights for this Plan7 state
-        aa_to_td_in: (n_aa,) mapping to transducer input tokens
-        td_log_trans: (n_in_td, n_out_td, S_td, S_td)
-        out_tok: output token index
-        semiring: LogSemiring
-    Returns:
-        (S_td,) updated transducer state values
-    """
-    # For each amino acid: emission_weight + td_trans[aa_td_in, out_tok] @ v_td
-    # Then reduce over amino acids
-    n_aa = aa_emit_log.shape[0]
-
-    # Gather transducer transitions for each aa
-    td_trans_per_aa = td_log_trans[aa_to_td_in, out_tok]  # (n_aa, S_td, S_td)
-
-    # v_td[src] + td_trans[src, dst] → (n_aa, S_td)
-    td_results = jax.vmap(
-        lambda tt: _td_matvec(tt, v_td, semiring)
-    )(td_trans_per_aa)  # (n_aa, S_td)
-
-    # Weight by emission probability
-    weighted = aa_emit_log[:, None] + td_results  # (n_aa, S_td)
-
-    return semiring.reduce(weighted, axis=0)  # (S_td,)
-
-
-def _td_emit_silent(v_td, aa_emit_log, aa_to_td_in, td_log_trans, semiring):
-    """Emit amino acid via Plan7, transducer consumes but produces no output.
-
-    Same as _td_emit_produce but with out_tok=0 (silent output).
-    """
-    td_trans_per_aa = td_log_trans[aa_to_td_in, 0]  # (n_aa, S_td, S_td)
-    td_results = jax.vmap(
-        lambda tt: _td_matvec(tt, v_td, semiring)
-    )(td_trans_per_aa)  # (n_aa, S_td)
-    weighted = aa_emit_log[:, None] + td_results  # (n_aa, S_td)
-    return semiring.reduce(weighted, axis=0)  # (S_td,)
-
-
-def _propagate_td_silent(v_td, td_silent, semiring):
+def _propagate_td_silent(v_td, td_silent, semiring, max_iter=100):
     """Propagate transducer silent transitions to fixed point."""
     def body_fn(carry):
-        prev, _ = carry
+        prev, _, i = carry
         update = _td_matvec(td_silent, prev, semiring)
-        new = semiring.plus(v_td, update)
-        return new, prev
+        return semiring.plus(v_td, update), prev, i + 1
 
     def cond_fn(carry):
-        new, prev = carry
-        return jnp.any(jnp.abs(new - prev) > 1e-10)
+        new, prev, i = carry
+        return (i < max_iter) & jnp.any(jnp.abs(new - prev) > 1e-10)
 
-    init = (v_td, jnp.full_like(v_td, NEG_INF))
-    result, _ = jax.lax.while_loop(cond_fn, body_fn, init)
+    init = (v_td, jnp.full_like(v_td, NEG_INF), 0)
+    result, _, _ = jax.lax.while_loop(cond_fn, body_fn, init)
     return result
 
 
 def _fused_plan7_dp(fm: FusedPlan7Machine, output_seq: jnp.ndarray,
                     semiring: LogSemiring) -> float:
-    """Fused Plan7+transducer DP with nested scans.
-
-    Outer scan: over output positions.
-    Inner scan: over core profile nodes k=1..K.
-    Flanking states handled separately at each outer step.
-    """
+    """Fused Plan7+transducer DP. See the module docstring for the cell layout."""
     K = fm.K
     S_td = fm.S_td
+    R = 2 * K + 3
+    NX, CX, JX = 2 * K, 2 * K + 1, 2 * K + 2
+    plus = semiring.plus
 
-    # Convert to JAX arrays
-    log_m_to_m = jnp.array(fm.log_m_to_m)
-    log_m_to_i = jnp.array(fm.log_m_to_i)
-    log_m_to_d = jnp.array(fm.log_m_to_d)
-    log_i_to_m = jnp.array(fm.log_i_to_m)
-    log_i_to_i = jnp.array(fm.log_i_to_i)
-    log_d_to_m = jnp.array(fm.log_d_to_m)
-    log_d_to_d = jnp.array(fm.log_d_to_d)
-    log_match_emit = jnp.array(fm.log_match_emit)
-    log_ins_emit = jnp.array(fm.log_ins_emit)
-    log_b_entry = jnp.array(fm.log_b_entry)
-    log_null_emit = jnp.array(fm.log_null_emit)
     td_log_trans = jnp.array(fm.td_log_trans)
-    aa_to_td_in = jnp.array(fm.aa_to_td_in)
     td_silent = jnp.array(fm.td_silent)
+    aa_to_td_in = jnp.array(fm.aa_to_td_in)
+    log_b_entry = jnp.array(fm.log_b_entry)
 
-    Lo = len(output_seq)
+    # Emission log-weights, one row per DP row: (R, n_aa)
+    row_emit = jnp.concatenate([
+        jnp.array(fm.log_match_emit), jnp.array(fm.log_ins_emit),
+        jnp.tile(jnp.array(fm.log_null_emit), (3, 1))])
 
-    # State representation:
-    #   core_m: (K, S_td) — at M_k pre-emission (ready for next emission)
-    #   core_i: (K, S_td) — at I_k pre-emission
-    #   core_d: (K, S_td) — at D_k (silent)
-    #   flanking: (N_FLANKING, S_td)
+    # The last node has no onward M/D transitions in local mode, and its insert
+    # state exits to E instead of to a next match state.
+    last = np.arange(K) == K - 1
+    node_weights = dict(
+        m_to_m=jnp.array(np.where(last, NEG_INF, fm.log_m_to_m)),
+        m_to_d=jnp.array(np.where(last, NEG_INF, fm.log_m_to_d)),
+        d_to_m=jnp.array(np.where(last, NEG_INF, fm.log_d_to_m)),
+        d_to_d=jnp.array(np.where(last, NEG_INF, fm.log_d_to_d)),
+        i_to_m=jnp.array(np.where(last, NEG_INF, fm.log_i_to_m)),
+        i_to_e=jnp.array(np.where(last, fm.log_i_to_m, NEG_INF)),
+        m_to_i=jnp.array(fm.log_m_to_i),
+        i_to_i=jnp.array(fm.log_i_to_i))
 
-    def _propagate_flanking_silent(flanking, semiring):
-        """Propagate silent flanking transitions (single-pass DAG).
+    # B -> M_k -> E -> Jx -> B is a silent cycle; b_star sums it exactly.
+    b_entry_sum = semiring.reduce(log_b_entry, axis=0)
+    if semiring.plus is jnp.logaddexp:
+        b_star = -jnp.log1p(-jnp.exp(b_entry_sum + fm.log_e_to_jx + fm.log_j_to_b))
+    else:
+        b_star = 0.0
 
-        The flanking silent graph is acyclic:
-          E->CX, E->JX, NX->B, JX->B, NX->N, CX->C, JX->J
-        A single pass in topological order suffices.
-        After applying flanking edges, propagate transducer silent at each state.
+    # Can the transducer read a residue without writing anything?
+    reads_silently = bool(np.any(fm.td_log_trans[1:, 0] > NEG_INF / 2))
+
+    def _emit(pre, out_tok):
+        """Plan7 emits from every pre row; the transducer reads and writes out_tok."""
+        trans = td_log_trans[aa_to_td_in, out_tok]  # (n_aa, S, S)
+
+        def one_residue(acc, x):
+            tt, w = x
+            res = jax.vmap(lambda v: _td_matvec(tt, v, semiring))(pre)
+            return plus(acc, w[:, None] + res), None
+
+        out, _ = jax.lax.scan(
+            one_residue, jnp.full((R, S_td), NEG_INF), (trans, row_emit.T))
+        return out
+
+    def _route_plan7(post):
+        """Plan7's silent moves, from post- to pre-emission states.
+
+        The transducer waits, so its state is unchanged. Returns the pre cells
+        and the weight of reaching T with the transducer in its end state.
         """
-        fl = flanking
-
-        # E -> CX
-        fl = fl.at[_CX].set(semiring.plus(fl[_CX], fl[_E] + fm.log_e_to_cx))
-
-        # E -> JX
-        fl = fl.at[_JX].set(semiring.plus(fl[_JX], fl[_E] + fm.log_e_to_jx))
-
-        # NX -> B
-        fl = fl.at[_B].set(semiring.plus(fl[_B], fl[_NX] + fm.log_n_to_b))
-
-        # JX -> B (must come after E -> JX)
-        fl = fl.at[_B].set(semiring.plus(fl[_B], fl[_JX] + fm.log_j_to_b))
-
-        # NX -> N
-        fl = fl.at[_N].set(semiring.plus(fl[_N], fl[_NX] + fm.log_n_loop))
-
-        # CX -> C (must come after E -> CX)
-        fl = fl.at[_C].set(semiring.plus(fl[_C], fl[_CX] + fm.log_c_loop))
-
-        # JX -> J (must come after E -> JX)
-        fl = fl.at[_J].set(semiring.plus(fl[_J], fl[_JX] + fm.log_j_loop))
-
-        # Propagate td silent at each flanking state
-        fl = jax.vmap(
-            lambda v: _propagate_td_silent(v, td_silent, semiring)
-        )(fl)
-
-        return fl
-
-    def _emit_output_step(core_m, core_i, core_d, flanking, out_tok, semiring):
-        """Process one output token: Plan7 emits -> transducer produces output.
-
-        Returns updated state after emission + silent propagation.
-        """
-        new_core_m = jnp.full((K, S_td), NEG_INF)
-        new_core_i = jnp.full((K, S_td), NEG_INF)
-        new_core_d = jnp.full((K, S_td), NEG_INF)
-        new_flanking = jnp.full((N_FLANKING, S_td), NEG_INF)
-
-        # 1. Core M_k emits amino acid, transducer produces output
-        def m_emit(k_data):
-            m_val, m_emit_log = k_data
-            return _td_emit_produce(
-                m_val, m_emit_log, aa_to_td_in, td_log_trans, out_tok, semiring)
-
-        m_emitted = jax.vmap(m_emit)((core_m, log_match_emit))  # (K, S_td)
-
-        # 2. Core I_k emits amino acid, transducer produces output
-        def i_emit(k_data):
-            i_val, i_emit_log = k_data
-            return _td_emit_produce(
-                i_val, i_emit_log, aa_to_td_in, td_log_trans, out_tok, semiring)
-
-        i_emitted = jax.vmap(i_emit)((core_i, log_ins_emit))  # (K, S_td)
-
-        # 3. Flanking N/C/J emit background, transducer produces output
-        n_emitted = _td_emit_produce(
-            flanking[_N], log_null_emit, aa_to_td_in, td_log_trans, out_tok, semiring)
-        c_emitted = _td_emit_produce(
-            flanking[_C], log_null_emit, aa_to_td_in, td_log_trans, out_tok, semiring)
-        j_emitted = _td_emit_produce(
-            flanking[_J], log_null_emit, aa_to_td_in, td_log_trans, out_tok, semiring)
-
-        # 4. Transducer produces output without Plan7 emission (td silent input)
-        td_delete = td_log_trans[0, out_tok]  # (S_td, S_td)
-
-        def apply_td_delete(v):
-            return _td_matvec(td_delete, v, semiring)
-
-        # Apply td_delete to all states
-        td_del_core_m = jax.vmap(apply_td_delete)(core_m)  # (K, S_td)
-        td_del_core_i = jax.vmap(apply_td_delete)(core_i)
-        td_del_core_d = jax.vmap(apply_td_delete)(core_d)
-        td_del_flanking = jax.vmap(apply_td_delete)(flanking)
-
-        # Combine: emitted + td_delete contributions
-        new_core_m = semiring.plus(m_emitted, td_del_core_m)
-        new_core_i = semiring.plus(i_emitted, td_del_core_i)
-        new_core_d = td_del_core_d  # D states don't emit in Plan7
-        new_flanking = new_flanking.at[_N].set(
-            semiring.plus(n_emitted, td_del_flanking[_N]))
-        new_flanking = new_flanking.at[_NX].set(td_del_flanking[_NX])
-        new_flanking = new_flanking.at[_B].set(td_del_flanking[_B])
-        new_flanking = new_flanking.at[_E].set(td_del_flanking[_E])
-        new_flanking = new_flanking.at[_CX].set(td_del_flanking[_CX])
-        new_flanking = new_flanking.at[_C].set(
-            semiring.plus(c_emitted, td_del_flanking[_C]))
-        new_flanking = new_flanking.at[_JX].set(td_del_flanking[_JX])
-        new_flanking = new_flanking.at[_J].set(
-            semiring.plus(j_emitted, td_del_flanking[_J]))
-
-        return new_core_m, new_core_i, new_core_d, new_flanking
-
-    def _route_post_emission(core_m, core_i, core_d, flanking, semiring):
-        """Route after emissions: Mx/Ix/D propagation + flanking silent.
-
-        Inner scan over core positions for the M->next, D->next chains.
-        Also handles insert self-loops and flanking routing.
-
-        Key invariant: core_m[k] is POST-emission (at Mx_k). The inner scan's
-        m_incoming carries PRE-emission mass arriving at M_k from left routing.
-        Only pre-emission M_k and D_k contribute to E (local exit).
-        Only post-emission Mx_k is routed through m_to_m/i/d.
-        Pre-emission M_k values persist in the returned core_m for next emission.
-        """
-        e_accum = jnp.full(S_td, NEG_INF)
-
-        def inner_route(carry, k):
-            m_incoming, d_incoming, e_acc = carry
-
-            # D_k: combine emit-step D_k with incoming from left
-            d_at_k = semiring.plus(core_d[k], d_incoming)
-            d_at_k = _propagate_td_silent(d_at_k, td_silent, semiring)
-
-            # Pre-emission M_k from routing (ONLY m_incoming, not core_m[k])
-            m_pre_k = _propagate_td_silent(m_incoming, td_silent, semiring)
-
-            # Post-emission Mx_k (core_m[k])
-            mx_k = _propagate_td_silent(core_m[k], td_silent, semiring)
-
-            # Post-emission Ix_k (core_i[k])
-            i_at_k = _propagate_td_silent(core_i[k], td_silent, semiring)
-
-            # E contributions: ONLY pre-emission M_k and D_k (not Mx_k)
-            e_acc = semiring.plus(e_acc, m_pre_k)
-            e_acc = semiring.plus(e_acc, d_at_k)
-
-            # Mx_k outgoing (post-emission only)
-            m_to_next = mx_k + log_m_to_m[k]
-            i_from_m = mx_k + log_m_to_i[k]
-            d_from_m = mx_k + log_m_to_d[k]
-
-            # Ix_k outgoing
-            m_from_i = i_at_k + log_i_to_m[k]
-            i_self = i_at_k + log_i_to_i[k]
-
-            # D_k outgoing
-            m_from_d = d_at_k + log_d_to_m[k]
-            d_from_d = d_at_k + log_d_to_d[k]
-
-            # Combined outgoing to next position
-            m_out = semiring.plus(m_to_next, semiring.plus(m_from_i, m_from_d))
-            d_out = semiring.plus(d_from_m, d_from_d)
-
-            # I_k gets contribution from Mx_k -> I_k and self-loop
-            new_i_k = semiring.plus(i_from_m, i_self)
-
-            return (m_out, d_out, e_acc), (m_pre_k, new_i_k)
-
-        init_carry = (jnp.full(S_td, NEG_INF), jnp.full(S_td, NEG_INF), e_accum)
-        (m_exit, d_exit, e_final), (all_m_pre, new_core_i) = jax.lax.scan(
-            inner_route, init_carry, jnp.arange(K))
-
-        # Build new flanking
-        new_flanking = jnp.full((N_FLANKING, S_td), NEG_INF)
-
-        # Nx receives from N (post-emission -> Nx)
-        new_flanking = new_flanking.at[_NX].set(flanking[_N])
-
-        # Cx receives from C (post-emission -> Cx)
-        new_flanking = new_flanking.at[_CX].set(flanking[_C])
-
-        # Jx receives from J (post-emission -> Jx)
-        new_flanking = new_flanking.at[_JX].set(flanking[_J])
-
-        # E receives from core
-        new_flanking = new_flanking.at[_E].set(e_final)
-
-        # Propagate silent flanking: NX->N/B, E->CX/JX, CX->C, JX->J/B
-        new_flanking = _propagate_flanking_silent(new_flanking, semiring)
-
-        # Final core_m = pre-emission from routing + new B entry
-        b_val = new_flanking[_B]
-        new_core_m = semiring.plus(
-            all_m_pre, log_b_entry[:, None] + b_val[None, :])
-
-        # B -> M_k -> E chain: new B-entry M_k can immediately exit to E
-        b_entries = log_b_entry[:, None] + b_val[None, :]  # (K, S_td)
-        b_entries_closed = jax.vmap(
-            lambda v: _propagate_td_silent(v, td_silent, semiring)
-        )(b_entries)  # (K, S_td)
-        e_from_b = semiring.reduce(b_entries_closed, axis=0)  # (S_td,)
-
-        # Propagate E -> CX -> C and E -> JX -> J -> B
-        e_closed = _propagate_td_silent(e_from_b, td_silent, semiring)
-
-        new_flanking = new_flanking.at[_E].set(
-            semiring.plus(new_flanking[_E], e_from_b))
-
-        # E -> CX
-        cx_inc = e_closed + fm.log_e_to_cx
-        new_flanking = new_flanking.at[_CX].set(
-            semiring.plus(new_flanking[_CX], cx_inc))
-
-        # CX -> C
-        c_inc = cx_inc + fm.log_c_loop
-        new_flanking = new_flanking.at[_C].set(
-            semiring.plus(new_flanking[_C], c_inc))
-
-        # E -> JX
-        jx_inc = e_closed + fm.log_e_to_jx
-        new_flanking = new_flanking.at[_JX].set(
-            semiring.plus(new_flanking[_JX], jx_inc))
-
-        # JX -> J
-        j_inc = jx_inc + fm.log_j_loop
-        new_flanking = new_flanking.at[_J].set(
-            semiring.plus(new_flanking[_J], j_inc))
-
-        # JX -> B -> M_k (multi-hit)
-        b_inc = jx_inc + fm.log_j_to_b
-        new_flanking = new_flanking.at[_B].set(
-            semiring.plus(new_flanking[_B], b_inc))
-        new_core_m = semiring.plus(
-            new_core_m, log_b_entry[:, None] + b_inc[None, :])
-
-        new_core_d = jnp.full((K, S_td), NEG_INF)
-
-        return new_core_m, new_core_i, new_core_d, new_flanking
-
-    def _get_terminal_val(flanking, semiring):
-        """Get terminal state value: Cx -> T."""
-        t_val = flanking[_CX] + fm.log_c_to_t
-        t_val = _propagate_td_silent(t_val, td_silent, semiring)
-        return t_val[fm.S_td - 1]
-
-    # Handle Plan7 emissions that don't produce output (silent transducer output)
-    # M_k and I_k can emit amino acids consumed silently by transducer
-    def _emit_silent_core(core_m, core_i, semiring):
-        """Plan7 core emits, transducer consumes silently (no output)."""
-        def m_silent(k_data):
-            m_val, m_emit_log = k_data
-            return _td_emit_silent(m_val, m_emit_log, aa_to_td_in, td_log_trans, semiring)
-
-        m_result = jax.vmap(m_silent)((core_m, log_match_emit))  # (K, S_td)
-
-        def i_silent(k_data):
-            i_val, i_emit_log = k_data
-            return _td_emit_silent(i_val, i_emit_log, aa_to_td_in, td_log_trans, semiring)
-
-        i_result = jax.vmap(i_silent)((core_i, log_ins_emit))  # (K, S_td)
-
-        return semiring.plus(core_m, m_result), semiring.plus(core_i, i_result)
-
-    # Initialize: manual 8-step DAG propagation (matching JS kernel)
-    core_m = jnp.full((K, S_td), NEG_INF)
-    core_i = jnp.full((K, S_td), NEG_INF)
-    core_d = jnp.full((K, S_td), NEG_INF)
-    flanking = jnp.full((N_FLANKING, S_td), NEG_INF)
-
-    # Step 1: S -> NX; propagate td_silent at NX
-    flanking = flanking.at[_NX, 0].set(0.0)
-    flanking = flanking.at[_NX].set(
-        _propagate_td_silent(flanking[_NX], td_silent, semiring))
-
-    # Step 2: NX -> B, NX -> N; propagate td_silent at B, N
-    flanking = flanking.at[_B].set(flanking[_NX] + fm.log_n_to_b)
-    flanking = flanking.at[_N].set(flanking[_NX] + fm.log_n_loop)
-    flanking = flanking.at[_B].set(
-        _propagate_td_silent(flanking[_B], td_silent, semiring))
-    flanking = flanking.at[_N].set(
-        _propagate_td_silent(flanking[_N], td_silent, semiring))
-
-    # Step 3: B -> M_k (pre-emission entry)
-    b_val = flanking[_B]
-    core_m = log_b_entry[:, None] + b_val[None, :]
-
-    # Step 4: M_k -> E (pre-emission local exit, weight 1); propagate td_silent at E
-    m_closed = jax.vmap(
-        lambda v: _propagate_td_silent(v, td_silent, semiring)
-    )(core_m)
-    e_val = semiring.reduce(m_closed, axis=0)
-    flanking = flanking.at[_E].set(e_val)
-    flanking = flanking.at[_E].set(
-        _propagate_td_silent(flanking[_E], td_silent, semiring))
-
-    # Step 5: E -> CX, E -> JX
-    flanking = flanking.at[_CX].set(flanking[_E] + fm.log_e_to_cx)
-    flanking = flanking.at[_JX].set(flanking[_E] + fm.log_e_to_jx)
-
-    # Step 6: JX -> B (multi-hit)
-    flanking = flanking.at[_B].set(
-        semiring.plus(flanking[_B], flanking[_JX] + fm.log_j_to_b))
-
-    # Step 7: CX -> C, JX -> J; propagate td_silent at CX, JX, C, J
-    flanking = flanking.at[_C].set(flanking[_CX] + fm.log_c_loop)
-    flanking = flanking.at[_J].set(flanking[_JX] + fm.log_j_loop)
-    for f in [_CX, _JX, _C, _J]:
-        flanking = flanking.at[f].set(
-            _propagate_td_silent(flanking[f], td_silent, semiring))
-
-    # Step 8: Multi-hit B -> M_k entries (from JX -> B increment)
-    jx_to_b = flanking[_JX] + fm.log_j_to_b
-    b_inc = _propagate_td_silent(jx_to_b, td_silent, semiring)
-    core_m = semiring.plus(core_m, log_b_entry[:, None] + b_inc[None, :])
-
-    # Handle initial silent emissions
-    core_m, core_i = _emit_silent_core(core_m, core_i, semiring)
-
-    if Lo == 0:
-        return _get_terminal_val(flanking, semiring)
-
-    # Outer scan over output positions
-    def scan_fn(carry, out_tok):
-        core_m, core_i, core_d, flanking = carry
-
-        # Emit output
-        core_m, core_i, core_d, flanking = _emit_output_step(
-            core_m, core_i, core_d, flanking, out_tok, semiring)
-
-        # Route and propagate
-        core_m, core_i, core_d, flanking = _route_post_emission(
-            core_m, core_i, core_d, flanking, semiring)
-
-        # Silent Plan7 emissions (transducer consumes, no output)
-        core_m, core_i = _emit_silent_core(core_m, core_i, semiring)
-
-        return (core_m, core_i, core_d, flanking), None
-
-    (core_m, core_i, core_d, flanking), _ = jax.lax.scan(
-        scan_fn, (core_m, core_i, core_d, flanking), output_seq)
-
-    return _get_terminal_val(flanking, semiring)
+        none = jnp.full(S_td, NEG_INF)
+
+        def node(carry, x):
+            m, d, e = carry
+            mx, ix, w = x
+            # In local mode M_k and D_k can exit to E
+            e = plus(e, plus(plus(m, d), ix + w['i_to_e']))
+            i_pre = plus(mx + w['m_to_i'], ix + w['i_to_i'])
+            m_next = plus(mx + w['m_to_m'],
+                          plus(ix + w['i_to_m'], d + w['d_to_m']))
+            d_next = plus(mx + w['m_to_d'], d + w['d_to_d'])
+            return (m_next, d_next, e), (m, i_pre)
+
+        (_, _, e), (m_pre, i_pre) = jax.lax.scan(
+            node, (none, none, none), (post[:K], post[K:2 * K], node_weights))
+
+        nx, cx, jx = post[NX], post[CX], post[JX]
+        b = b_star + plus(nx + fm.log_n_to_b,
+                          plus(jx, e + fm.log_e_to_jx) + fm.log_j_to_b)
+        m_pre = plus(m_pre, log_b_entry[:, None] + b[None, :])
+        e = plus(e, b + b_entry_sum)
+        c = plus(cx, e + fm.log_e_to_cx)
+        flanks = jnp.stack([nx + fm.log_n_loop, c + fm.log_c_loop,
+                            plus(jx, e + fm.log_e_to_jx) + fm.log_j_loop])
+        return (jnp.concatenate([m_pre, i_pre, flanks]),
+                c[S_td - 1] + fm.log_c_to_t)
+
+    close = jax.vmap(lambda v: _propagate_td_silent(v, td_silent, semiring))
+
+    def _settle(arrived):
+        """All moves that write no output, from newly arrived post cells."""
+        post = close(arrived)
+        pre, terminal = _route_plan7(post)
+        if not reads_silently:
+            return post, pre, terminal
+
+        # Pass n covers paths on which n residues are read silently.
+        def body(carry):
+            post, pre, terminal, routed, _, i = carry
+            arrived = close(_emit(routed, 0))
+            routed, term = _route_plan7(arrived)
+            new_pre = plus(pre, routed)
+            changed = jnp.any(new_pre - pre > _CONVERGENCE_TOL)
+            return (plus(post, arrived), new_pre, plus(terminal, term),
+                    routed, changed, i + 1)
+
+        def cond(carry):
+            return carry[4] & (carry[5] < 2 * K + 100)
+
+        init = (post, pre, terminal, pre, jnp.array(True), 0)
+        post, pre, terminal, _, _, _ = jax.lax.while_loop(cond, body, init)
+        return post, pre, terminal
+
+    start = jnp.full((R, S_td), NEG_INF).at[NX, 0].set(0.0)
+    cells = _settle(start)
+
+    if len(output_seq) == 0:
+        return cells[2]
+
+    def scan_fn(cells, out_tok):
+        post, pre, _ = cells
+        # Plan7 emits a residue and the transducer writes out_tok, or the
+        # transducer writes out_tok without reading, before Plan7 moves on.
+        td_write = td_log_trans[0, out_tok]
+        arrived = plus(
+            _emit(pre, out_tok),
+            jax.vmap(lambda v: _td_matvec(td_write, v, semiring))(post))
+        return _settle(arrived), None
+
+    (_, _, terminal), _ = jax.lax.scan(scan_fn, cells, output_seq)
+    return terminal
 
 
 def fused_plan7_log_forward(fm: FusedPlan7Machine,

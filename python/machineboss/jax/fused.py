@@ -8,6 +8,12 @@ transducer, which produces the final output (e.g. DNA).
 Like GeneWise, this fused approach avoids materializing the huge
 composite state space.
 
+Each composite path must be counted exactly once, so the order in which the two
+machines move is fixed, following the "waiting machine" convention that `boss`
+uses for composition: the transducer makes its input-free moves as soon as Plan7
+has emitted (`post` cells), then waits while Plan7 makes its silent moves (`pre`
+cells), until Plan7's next emission. See also fused_plan7.py.
+
 JIT-compilable: all loops use jax.lax.scan / jax.lax.while_loop.
 Semiring-parameterized: same code for Forward (LOGSUMEXP) and Viterbi (MAXPLUS).
 """
@@ -124,30 +130,34 @@ def _fused_dp(fused: FusedMachine, output_seq: jnp.ndarray,
     # Token mask: which Plan7 output tokens are emitting (> 0) and map to valid TD input
     emit_mask = (jnp.arange(n_p7_out) > 0) & (p7_out_to_td_in > 0)  # (n_p7_out,)
 
-    def propagate_silent_composite(cell):
-        """Propagate silent transitions in both Plan7 and transducer."""
+    td_silent = td_log_trans[0, 0]  # (S_td, S_td)
+
+    # Can the transducer read a symbol without writing anything?
+    reads_silently = bool(np.any(fused.td_log_trans[1:, 0] > NEG_INF / 2))
+
+    def close(cell, update_fn, max_iter):
+        """Sum over any number of silent moves, by iterating to a fixed point."""
         def body_fn(carry):
-            prev, _ = carry
-
-            # Plan7 silent: sum over p7_src
-            p7_update = semiring.reduce(
-                prev[:, None, :] + p7_silent[:, :, None], axis=0)  # (S_p7, S_td)
-
-            # Transducer silent: sum over td_src
-            td_silent = td_log_trans[0, 0]  # (S_td, S_td)
-            td_update = semiring.reduce(
-                prev[:, :, None] + td_silent[None, :, :], axis=1)  # (S_p7, S_td)
-
-            new = semiring.plus(cell, semiring.plus(p7_update, td_update))
-            return new, prev
+            prev, _, i = carry
+            return semiring.plus(cell, update_fn(prev)), prev, i + 1
 
         def cond_fn(carry):
-            new, prev = carry
-            return jnp.any(jnp.abs(new - prev) > 1e-10)
+            new, prev, i = carry
+            return (i < max_iter) & jnp.any(jnp.abs(new - prev) > 1e-10)
 
-        init = (cell, jnp.full_like(cell, NEG_INF))
-        result, _ = jax.lax.while_loop(cond_fn, body_fn, init)
+        init = (cell, jnp.full_like(cell, NEG_INF), 0)
+        result, _, _ = jax.lax.while_loop(cond_fn, body_fn, init)
         return result
+
+    def close_td(cell):
+        """Transducer silent moves: cell[p7, td_src] + td_silent[td_src, td_dst]."""
+        return close(cell, lambda v: semiring.reduce(
+            v[:, :, None] + td_silent[None, :, :], axis=1), S_td + 100)
+
+    def close_p7(cell):
+        """Plan7 silent moves: cell[p7_src, td] + p7_silent[p7_src, p7_dst]."""
+        return close(cell, lambda v: semiring.reduce(
+            v[:, None, :] + p7_silent[:, :, None], axis=0), S_p7 + 100)
 
     def emit_produce(prev, out_tok):
         """Plan7 emits intermediate symbol, transducer produces output.
@@ -181,50 +191,45 @@ def _fused_dp(fused: FusedMachine, output_seq: jnp.ndarray,
         return semiring.reduce(
             prev[:, :, None] + td_trans[None, :, :], axis=1)  # (S_p7, S_td)
 
-    def p7_emit_no_output(cell):
-        """Plan7 emits, transducer consumes silently (no output produced)."""
-        # Gather transducer silent-input transitions for each P7 output token
-        td_trans_silent = td_log_trans[p7_out_to_td_in, 0]  # (n_p7_out, S_td, S_td)
+    def settle(arrived):
+        """All moves that write no output, from newly arrived post cells."""
+        post = close_td(arrived)
+        pre = close_p7(post)
+        if not reads_silently:
+            return post, pre
 
-        intermediate = semiring.reduce(
-            cell[None, :, None, :] + p7_log_trans[:, :, :, None],
-            axis=1)  # (n_p7_out, S_p7, S_td)
+        # Pass n covers paths on which n symbols are read silently.
+        def body_fn(carry):
+            post, pre, last, _, i = carry
+            arrived = close_td(emit_produce(last, 0))
+            last = close_p7(arrived)
+            new_pre = semiring.plus(pre, last)
+            changed = jnp.any(new_pre - pre > 1e-6)
+            return semiring.plus(post, arrived), new_pre, last, changed, i + 1
 
-        result = semiring.reduce(
-            intermediate[:, :, :, None] + td_trans_silent[:, None, :, :],
-            axis=2)  # (n_p7_out, S_p7, S_td)
+        def cond_fn(carry):
+            return carry[3] & (carry[4] < S_p7 + 100)
 
-        result = jnp.where(emit_mask[:, None, None], result, NEG_INF)
-        update = semiring.reduce(result, axis=0)  # (S_p7, S_td)
-        return semiring.plus(cell, update)
+        init = (post, pre, pre, jnp.array(True), 0)
+        post, pre, _, _, _ = jax.lax.while_loop(cond_fn, body_fn, init)
+        return post, pre
 
     # Initialize: start state (0, 0)
-    init_cell = jnp.full((S_p7, S_td), NEG_INF)
-    init_cell = init_cell.at[0, 0].set(0.0)
+    start = jnp.full((S_p7, S_td), NEG_INF).at[0, 0].set(0.0)
+    cells = settle(start)
 
-    # Propagate silent → P7 emit (no output) → silent at position 0
-    init_cell = propagate_silent_composite(init_cell)
-    init_cell = p7_emit_no_output(init_cell)
-    init_cell = propagate_silent_composite(init_cell)
+    if Lo > 0:
+        def scan_fn(cells, out_tok):
+            post, pre = cells
+            # Plan7 emits and the transducer writes out_tok, or the transducer
+            # writes out_tok without reading, before Plan7 moves on.
+            arrived = semiring.plus(emit_produce(pre, out_tok),
+                                    td_delete(post, out_tok))
+            return settle(arrived), None
 
-    if Lo == 0:
-        return init_cell[S_p7 - 1, S_td - 1]
+        cells, _ = jax.lax.scan(scan_fn, cells, output_seq)
 
-    # Scan over output positions
-    def scan_fn(prev, out_tok):
-        # Transitions that produce output
-        cell = emit_produce(prev, out_tok)
-        cell = semiring.plus(cell, td_delete(prev, out_tok))
-
-        # Silent and internal P7 emissions
-        cell = propagate_silent_composite(cell)
-        cell = p7_emit_no_output(cell)
-        cell = propagate_silent_composite(cell)
-
-        return cell, None
-
-    final_cell, _ = jax.lax.scan(scan_fn, init_cell, output_seq)
-    return final_cell[S_p7 - 1, S_td - 1]
+    return cells[1][S_p7 - 1, S_td - 1]
 
 
 def fused_log_forward(fused: FusedMachine,

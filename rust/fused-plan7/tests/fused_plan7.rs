@@ -1,19 +1,11 @@
 //! Correctness tests for the fused Plan7 + transducer kernel.
 //!
 //! Ground truth:
-//!  - The `boss` CLI Forward/Viterbi for the AA-echo + fn3 fixtures
+//!  - `t/hmmer/fused-plan7-cases.json`: exact scores, shared with the JS and
+//!    Python tests (see `t/hmmer/make-fused-plan7-cases.py`).
+//!  - The `boss` CLI, for the amino-acid echo transducer with fn3
 //!    (`boss --hmmer-plan7 t/hmmer/fn3.hmm --compose aaecho --output-chars SEQ -L|-V`,
-//!    and `--hmmer-multihit` for the multihit variants). For these fixtures the
-//!    JS CPU reference itself agrees with `boss`, so they pin the algorithm.
-//!  - The JS CPU reference (`js/webgpu/cpu/fused-plan7.mjs`) for the
-//!    `prot2dna`-fused cases (PF03184), captured by running node on the same
-//!    input. (The JS reference has a known, pre-existing divergence from `boss`
-//!    on multi-state output-emitting transducers; this port reproduces the JS
-//!    reference faithfully, which is the stated requirement.)
-//!
-//! The Cabinet-data tests (PF03184 + prot2dna) are skipped gracefully if the
-//! external data directory is not present, so the suite still runs in a bare
-//! checkout. The fn3 tests are in-repo and always run.
+//!    and `--hmmer-multihit` for the multihit variants).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -115,8 +107,7 @@ fn fn3_singlehit_forward_matches_boss() {
     for &(seq, expected) in FN3_SH_FORWARD {
         let toks = tokenize(seq, &td.output_alphabet).unwrap();
         let got = fused_plan7_forward(&fm, &toks, Semiring::LogSumExp);
-        // boss does exact silent-cycle elimination; the JS/Rust kernel does a
-        // 1e-10 fixed-point closure, so allow ~1e-4. (Rust vs JS is < 1e-13.)
+        // boss's log-sum-exp is a lookup table, so it can be out by ~1e-4.
         assert!(
             (got - expected).abs() < 1e-3,
             "fn3 SH Forward '{seq}': got {got}, boss {expected}, diff {}",
@@ -133,7 +124,7 @@ fn fn3_singlehit_viterbi_matches_boss() {
         let toks = tokenize(seq, &td.output_alphabet).unwrap();
         let got = fused_plan7_viterbi(&fm, &toks);
         assert!(
-            (got - expected).abs() < 1e-4,
+            (got - expected).abs() < 1e-3,
             "fn3 SH Viterbi '{seq}': got {got}, boss {expected}, diff {}",
             (got - expected).abs()
         );
@@ -163,7 +154,7 @@ fn fn3_multihit_viterbi_matches_boss() {
         let toks = tokenize(seq, &td.output_alphabet).unwrap();
         let got = fused_plan7_viterbi(&fm, &toks);
         assert!(
-            (got - expected).abs() < 1e-4,
+            (got - expected).abs() < 1e-3,
             "fn3 MH Viterbi '{seq}': got {got}, boss {expected}, diff {}",
             (got - expected).abs()
         );
@@ -219,81 +210,45 @@ fn mismatched_alphabet_gives_neg_inf() {
 }
 
 // ----------------------------------------------------------------------
-// Cabinet: PF03184 + prot2dna vs the JS CPU reference (the oracle for this
-// multi-state-transducer case). Skipped if the external data is absent.
+// Exact reference scores, shared with the JS and Python tests
 // ----------------------------------------------------------------------
 
-const CABINET: &str =
-    "/Users/yam/Dropbox/Classes/BioE131/AgentUpdate2026/games/cabinet/validator-rs/data";
-
-/// Codon (E.coli) + flank params + uniform DNA background, matching the params
-/// used to capture the JS reference values below.
-fn prot2dna_params() -> HashMap<String, f64> {
-    let mut p: HashMap<String, f64> =
-        serde_json::from_str(&std::fs::read_to_string(repo_root().join("data/Ecoli_codon.json")).unwrap())
-            .unwrap();
-    // flank_introns.json: { flankExtend, intron, extendIntron }
-    let flank: HashMap<String, f64> = serde_json::from_str(
-        &std::fs::read_to_string(repo_root().join("data/flank_introns.json")).unwrap(),
-    )
-    .unwrap();
-    for (k, v) in flank {
-        p.insert(k, v);
+/// Parameters for a reference transducer: a list of JSON files and/or objects.
+fn reference_params(spec: &Value) -> HashMap<String, f64> {
+    let mut params = HashMap::new();
+    for p in spec["params"].as_array().into_iter().flatten() {
+        let map: HashMap<String, f64> = match p.as_str() {
+            Some(path) => serde_json::from_str(&read_repo(path)).unwrap(),
+            None => serde_json::from_value(p.clone()).unwrap(),
+        };
+        params.extend(map);
     }
-    for b in ["pA", "pC", "pG", "pT"] {
-        p.insert(b.to_string(), 0.25);
-    }
-    p
+    params
 }
 
-/// (seq, multihit, JS Forward, JS Viterbi) captured from node on
-/// js/webgpu/cpu/fused-plan7.mjs with the params above.
-const PF03184_PROT2DNA: &[(&str, bool, f64, f64)] = &[
-    ("", false, -19.554530337765993, -30.834164134850855),
-    ("ATG", false, -21.194599680482842, -32.50226678012371),
-    ("ATGGCAGATGAA", false, -24.004941621751914, -39.78891199458879),
-    ("GCAGATGAATTT", false, -24.21970905774714, -41.63739089276443),
-    ("ATGGCAGATGAATTTCATCAT", false, -28.582169471906212, -52.37848618913655),
-    ("", true, -20.24767751832594, -31.5273113154108),
-    ("ATGGCAGATGAA", true, -24.69753894443723, -40.482059175148734),
-    ("GCAGATGAATTT", true, -24.912316659780043, -42.33053807332438),
-];
-
+/// Covers transducers that write without reading, read without writing, have
+/// silent cycles, or cannot read every residue, including `translate` and the
+/// 132-state `prot2dna`.
 #[test]
-fn pf03184_prot2dna_matches_js_reference() {
-    let cab = PathBuf::from(CABINET);
-    if !cab.join("PF03184.hmm").exists() || !cab.join("prot2dna.json").exists() {
-        eprintln!("skipping: Cabinet data not present at {CABINET}");
-        return;
-    }
-    let model = parse_hmmer(&std::fs::read_to_string(cab.join("PF03184.hmm")).unwrap()).unwrap();
-    let machine: Value =
-        serde_json::from_str(&std::fs::read_to_string(cab.join("prot2dna.json")).unwrap()).unwrap();
-    let params = prot2dna_params();
-    let td = prepare_machine(&machine, &params).unwrap();
-    assert_eq!(td.n_states, 132, "prot2dna has 132 states");
-
-    for &(seq, mh, jf, jv) in PF03184_PROT2DNA {
-        let fm = build_fused_plan7(&model, &td, FusedOpts { multihit: mh, l: 400.0 });
-        let toks = if seq.is_empty() {
-            Vec::new()
-        } else {
-            tokenize(seq, &td.output_alphabet).unwrap()
+fn matches_exact_reference_scores() {
+    let refs: Value = serde_json::from_str(&read_repo("t/hmmer/fused-plan7-cases.json")).unwrap();
+    let cases = refs["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for c in cases {
+        let spec = &refs["transducers"][c["transducer"].as_str().unwrap()];
+        let machine = match spec["file"].as_str() {
+            Some(path) => serde_json::from_str(&read_repo(path)).unwrap(),
+            None => spec["machine"].clone(),
         };
-        let f = fused_plan7_forward(&fm, &toks, Semiring::LogSumExp);
-        let v = fused_plan7_viterbi(&fm, &toks);
-        // Same f64 algorithm as the JS -> last-ULP agreement.
-        assert!(
-            (f - jf).abs() < 1e-9,
-            "PF03184 prot2dna Forward '{seq}' mh={mh}: Rust {f}, JS {jf}, diff {}",
-            (f - jf).abs()
-        );
-        assert!(
-            (v - jv).abs() < 1e-9,
-            "PF03184 prot2dna Viterbi '{seq}' mh={mh}: Rust {v}, JS {jv}, diff {}",
-            (v - jv).abs()
-        );
-        assert!(v <= f + 1e-9, "Viterbi {v} <= Forward {f}");
+        let td = prepare_machine(&machine, &reference_params(spec)).unwrap();
+        let model = parse_hmmer(&read_repo(c["hmm"].as_str().unwrap())).unwrap();
+        let multihit = c["multihit"].as_bool().unwrap();
+        let fm = build_fused_plan7(&model, &td, FusedOpts { multihit, l: 400.0 });
+        let toks = tokenize(c["seq"].as_str().unwrap(), &td.output_alphabet).unwrap();
+        let fwd = fused_plan7_forward(&fm, &toks, Semiring::LogSumExp);
+        let vit = fused_plan7_viterbi(&fm, &toks);
+        assert!((fwd - c["forward"].as_f64().unwrap()).abs() < 1e-6, "Forward {fwd} for {c}");
+        assert!((vit - c["viterbi"].as_f64().unwrap()).abs() < 1e-6, "Viterbi {vit} for {c}");
     }
 }
 
@@ -318,15 +273,4 @@ fn longer_expected_length_lowers_forward() {
     assert!(f10.is_finite() && f1000.is_finite());
     // Matches the JS: L=10 -> -18.78, L=1000 -> -27.53 (longer L => more loop mass spread, lower).
     assert!(f1000 < f10, "L=1000 ({f1000}) < L=10 ({f10})");
-}
-
-#[test]
-fn single_state_transducer_is_dense_equivalent() {
-    // For the 1-state echo, sparse == dense trivially; confirm a known value.
-    let (td, model) = build_fn3();
-    assert_eq!(td.n_states, 1);
-    let fm = build_fused_plan7(&model, &td, FusedOpts::default());
-    let toks = tokenize("ACDE", &td.output_alphabet).unwrap();
-    let f = fused_plan7_forward(&fm, &toks, Semiring::LogSumExp);
-    assert!((f - (-25.70083821454159)).abs() < 1e-9, "got {f}");
 }

@@ -73,10 +73,7 @@ impl Semiring {
     ///  - logsumexp: `m + log(sum exp(x_i - m))` over finite entries, where `m`
     ///    is the max; returns NEG_INF if the max is NEG_INF.
     ///
-    /// IMPORTANT: this performs a single max scan then a single sum scan, in the
-    /// same order the JS does, so the float64 result is bit-identical for a given
-    /// iteration order. Callers must pass values in the same order as the JS
-    /// (`src` ascending) to stay bit-identical.
+    /// This performs a single max scan then a single sum scan, as the JS does.
     #[inline]
     pub fn reduce<I>(self, iter: I) -> f64
     where

@@ -91,6 +91,52 @@ export function packFusedPlan7ModelData(fm) {
 }
 
 /**
+ * WGSL source of a fused kernel: shared functions plus the kernel itself, with
+ * function-local arrays sized for the transducer.
+ *
+ * @param {string} kernel - Shader filename
+ * @param {number} S_td - Transducer state count
+ * @returns {string}
+ */
+export function fusedPlan7ShaderSource(kernel, S_td) {
+  return `const MAX_S: u32 = ${S_td}u;\n`
+    + loadShader('fused-plan7-common.wgsl') + '\n' + loadShader(kernel);
+}
+
+/**
+ * Override constants shared by both fused kernels.
+ */
+export function fusedPlan7Constants(fm, semiringType) {
+  const { K, n_aa, S_td, n_in_td, n_out_td, td_edges } = fm;
+  let readsSilently = 0;
+  for (let i = 1; i < n_in_td; i++) {
+    if (td_edges[i * n_out_td].src.length > 0) readsSilently = 1;
+  }
+  return {
+    K, S_TD: S_td, N_AA: n_aa, N_OUT_TD: n_out_td,
+    USE_MAX: semiringType === 'maxplus' ? 1 : 0,
+    READS_SILENTLY: readsSilently,
+    N_IN_TD: n_in_td,
+  };
+}
+
+/**
+ * Run fn with GPU validation errors turned into exceptions. Otherwise WebGPU
+ * skips the invalid dispatch and the result buffer silently reads back as zeros.
+ */
+export async function withGPUValidation(device, fn) {
+  device.pushErrorScope('validation');
+  let result, error;
+  try {
+    result = await fn();
+  } finally {
+    error = await device.popErrorScope();
+  }
+  if (error) throw new Error(`Fused Plan7 GPU kernel failed: ${error.message}`);
+  return result;
+}
+
+/**
  * Pack sequences into a flat Uint32Array with offset table.
  *
  * Layout: [offset_0, offset_1, ..., offset_B, tok_0_0, tok_0_1, ..., tok_{B-1}_last]
@@ -129,57 +175,52 @@ export async function fusedPlan7BatchGPU(device, fusedData, outputSeqs, semiring
   const B = outputSeqs.length;
   if (B === 0) return new Float64Array(0);
 
-  const { K, n_aa, S_td, n_in_td, n_out_td } = fusedData;
-  const useMax = semiringType === 'maxplus' ? 1 : 0;
+  const { K, S_td } = fusedData;
 
   // Pack model data
   const modelData = packFusedPlan7ModelData(fusedData);
   const seqData = packSequences(outputSeqs);
 
-  // Workspace: per sequence, need core_m(K*S_td) + core_i(K*S_td) + core_d(K*S_td) + flanking(8*S_td)
-  const wsPerSeq = 3 * K * S_td + 8 * S_td;
-  const wsSize = B * wsPerSeq;
+  // Workspace: per sequence, 3 cell arrays of (2K+3) rows by S_td states
+  const wsSize = B * 3 * (2 * K + 3) * S_td;
 
-  // Create GPU buffers
-  const modelBuffer = createStorageBuffer(device, modelData);
-  const seqBuffer = createStorageBuffer(device, seqData);
-  const outputBuffer = createEmptyBuffer(device, B * 4,
-    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
-  const workspaceBuffer = createEmptyBuffer(device, wsSize * 4,
-    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+  const resultF32 = await withGPUValidation(device, async () => {
+    // Create GPU buffers
+    const modelBuffer = createStorageBuffer(device, modelData);
+    const seqBuffer = createStorageBuffer(device, seqData);
+    const outputBuffer = createEmptyBuffer(device, B * 4,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+    const workspaceBuffer = createEmptyBuffer(device, wsSize * 4,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
 
-  // Load and compile shader
-  const commonSource = loadShader('fused-plan7-common.wgsl');
-  const batchSource = loadShader('fused-plan7-batch.wgsl');
-  const shaderSource = commonSource + '\n' + batchSource;
+    // Load and compile shader
+    const pipeline = createPipeline(device,
+      fusedPlan7ShaderSource('fused-plan7-batch.wgsl', S_td),
+      fusedPlan7Constants(fusedData, semiringType));
 
-  const pipeline = createPipeline(device, shaderSource, {
-    K, S_TD: S_td, N_AA: n_aa,
-    N_OUT_TD: n_out_td, N_IN_TD: n_in_td,
-    USE_MAX: useMax,
+    const bindGroup = createBindGroup(device, pipeline, 0, [
+      modelBuffer, seqBuffer, outputBuffer, workspaceBuffer,
+    ]);
+
+    // Dispatch B workgroups
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(B);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+
+    // Read back results
+    const data = await readBuffer(device, outputBuffer, B * 4);
+
+    // Cleanup
+    modelBuffer.destroy();
+    seqBuffer.destroy();
+    outputBuffer.destroy();
+    workspaceBuffer.destroy();
+    return data;
   });
-
-  const bindGroup = createBindGroup(device, pipeline, 0, [
-    modelBuffer, seqBuffer, outputBuffer, workspaceBuffer,
-  ]);
-
-  // Dispatch B workgroups
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bindGroup);
-  pass.dispatchWorkgroups(B);
-  pass.end();
-  device.queue.submit([encoder.finish()]);
-
-  // Read back results
-  const resultF32 = await readBuffer(device, outputBuffer, B * 4);
-
-  // Cleanup
-  modelBuffer.destroy();
-  seqBuffer.destroy();
-  outputBuffer.destroy();
-  workspaceBuffer.destroy();
 
   // Convert to Float64Array
   const result = new Float64Array(B);

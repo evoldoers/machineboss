@@ -935,8 +935,18 @@ test-json-revcomp:
 test-json-transpose:
 	@$(TEST) $(WRAPBOSS) t/machine/transpose-gen001.json t/expect/json-transpose.json
 
+# Rust fused Plan7+transducer kernel, against exact scores in t/hmmer/fused-plan7-cases.json.
+# The JS/WebGPU and Python/JAX kernels are tested against the same scores by
+# test-webgpu-fused-plan7 and pytest.
+test-rust-fused-plan7:
+	@if command -v cargo > /dev/null 2>&1; then \
+	  cargo test --release --quiet --manifest-path rust/fused-plan7/Cargo.toml; \
+	else \
+	  echo "                              test-rust-fused-plan7     skip: cargo not in PATH"; \
+	fi
+
 # Top-level test target
-TESTS = $(INVALID_SCHEMA_TESTS) $(VALID_SCHEMA_TESTS) $(COMPOSE_TESTS) $(CONSTRUCT_TESTS) $(INVALID_CONSTRUCT_TESTS) $(IO_TESTS) $(ALGEBRA_TESTS) $(DP_TESTS) $(CODEGEN_TESTS) $(DECODE_TESTS) $(EXPR_TESTS) $(CLI_TESTS) $(PRESET_TESTS) $(JSON_API_TESTS)
+TESTS = $(INVALID_SCHEMA_TESTS) $(VALID_SCHEMA_TESTS) $(COMPOSE_TESTS) $(CONSTRUCT_TESTS) $(INVALID_CONSTRUCT_TESTS) $(IO_TESTS) $(ALGEBRA_TESTS) $(DP_TESTS) $(CODEGEN_TESTS) $(DECODE_TESTS) $(EXPR_TESTS) $(CLI_TESTS) $(PRESET_TESTS) $(JSON_API_TESTS) test-rust-fused-plan7
 TESTLEN = $(shell python3 -c "print(max(len(s) for s in '$(TESTS)'.split()))")
 
 TEST = python3 t/testexpect.py $@ $(TESTLEN)

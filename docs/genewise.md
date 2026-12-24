@@ -128,11 +128,24 @@ viterbi_score = fused_log_viterbi(fused, output_seq)
 
 ### Exact equivalence with composition
 
-The fused kernel computes exactly the same result as explicit composition
+The fused kernel computes the same result as explicit composition
 followed by the standard Forward or Viterbi algorithm.
-This is verified by tests that compare the fused output against
-`boss --hmmer-plan7 ... --compose ... -L` for the same inputs
-(see `python/machineboss/jax/test/test_fused.py` and `test_fused_plan7.py`).
+
+For this to work, each path through the composite machine must be counted exactly once.
+If the profile and the transducer can both move silently,
+the same pair of moves could be made in either order,
+and a DP that allows both orders will count that path twice.
+So the fused kernels fix the order, in the same way as `boss --compose`:
+
+1. As soon as the profile has emitted an amino acid, the transducer makes all the moves
+   that don't need another one
+   (silent transitions, and transitions that write output without reading).
+2. The transducer then waits, while the profile makes its silent moves.
+3. The profile emits its next amino acid, and the transducer reads it.
+
+One difference to be aware of: if there are silent cycles, `boss --compose` sums them
+into the transition weights, so the score from `boss ... -V` can be slightly
+higher than that of the single best path. The fused kernels return the best path.
 
 ## Plan7-aware Fused Kernel
 
@@ -191,20 +204,15 @@ like the N and C flanking states.
 
 ### Equivalence testing
 
-The Plan7-aware kernel is tested for exact equivalence with the generic fused kernel
-(which in turn is tested against explicit composition via the `boss` CLI):
+The fused kernels (JAX, JavaScript, WebGPU and Rust) are all tested against
+the same set of exact scores, in `t/hmmer/fused-plan7-cases.json`.
+These cover single- and multi-hit profiles, with transducers that
+write without reading, read without writing, have silent cycles,
+or can't read every amino acid, including the `translate` and `prot2dna` presets.
 
-```
-test_fused_plan7.py::TestFusedPlan7Forward::test_vs_boss_compose
-    Plan7 fused == boss --hmmer-plan7 ... --compose ... -L
-
-test_fused_plan7.py::TestFusedPlan7Forward::test_fn3_bitecho
-    Plan7 fused == generic fused (FusedMachine)
-```
-
-Both kernels produce identical log-likelihoods (within numerical tolerance)
-for the same inputs, confirming that the Plan7-specific optimizations
-do not change the mathematical result.
+The scores come from `t/hmmer/make-fused-plan7-cases.py`, which composes the two machines
+explicitly and sums over silent paths by solving a linear system,
+so it shares no code with the kernels.
 
 ## When to Use Each Approach
 
@@ -212,7 +220,7 @@ do not change the mathematical result.
 |----------|----------|---------|
 | Explicit composition (`boss --compose`) | Small machines, or when you need the composed machine as a JSON file | C++ CLI, WebGPU, JavaScript |
 | Generic fused (`FusedMachine`) | Moderate-sized generators with any transducer | Python/JAX only |
-| Plan7-aware fused (`FusedPlan7Machine`) | Large HMMER profiles — exploits linear chain structure for efficiency | Python/JAX, JavaScript |
+| Plan7-aware fused (`FusedPlan7Machine`) | Large HMMER profiles — exploits linear chain structure for efficiency | Python/JAX, JavaScript, WebGPU, Rust |
 
 The Python/JAX fused kernels are JIT-compiled by JAX, making them suitable for
 GPU acceleration and gradient computation (for differentiable sequence analysis).
@@ -220,7 +228,7 @@ GPU acceleration and gradient computation (for differentiable sequence analysis)
 ### JavaScript fused kernel
 
 The Plan7-aware fused kernel is also available in the JavaScript/WebGPU backend
-as a CPU implementation (Float64Array). It can be used in Node.js or any
+as a CPU implementation (Float64Array), with [WebGPU versions](/webgpu/) of the same algorithm. It can be used in Node.js or any
 JavaScript runtime:
 
 ```javascript
@@ -236,8 +244,33 @@ const ll = await mb.fusedForward(outTok);
 const vitScore = await mb.fusedViterbi(outTok);
 ```
 
-The JavaScript kernel provides Float64 precision, giving tighter agreement
-with the C++ `boss` CLI than the JAX f32 implementation.
+The JavaScript CPU kernel uses Float64 precision; the JAX and WebGPU kernels use f32.
+
+### Rust fused kernel
+
+The `rust/fused-plan7` crate is a port of the JavaScript CPU kernel.
+It uses f64, stores the transducer sparsely, and builds for `wasm32-unknown-unknown`.
+
+```rust
+use fused_plan7::{build_fused_plan7, fused_plan7_forward, parse_hmmer,
+                  prepare_machine, tokenize, FusedOpts, Semiring};
+
+let model = parse_hmmer(&hmmer_text)?;
+let transducer = prepare_machine(&transducer_json, &params)?;
+let fused = build_fused_plan7(&model, &transducer, FusedOpts { multihit: false, l: 400.0 });
+let output = tokenize("ACGTACGT", &transducer.output_alphabet)?;
+let ll = fused_plan7_forward(&fused, &output, Semiring::LogSumExp);
+```
+
+To try it from the command line
+(the arguments are the profile, the transducer, a parameter file or `-`, and the sequence):
+
+```bash
+cargo run --release --manifest-path rust/fused-plan7/Cargo.toml --example score -- \
+  t/hmmer/fn3.hmm preset/translate.json data/Ecoli_codon.json GCTTGTGAT
+```
+
+Run its tests with `make test-rust-fused-plan7`.
 
 ## References
 
